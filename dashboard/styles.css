@@ -1,0 +1,161 @@
+/* Gatekeeper CDN SOC Dashboard Custom Styles */
+
+/* Smooth Transitions */
+* {
+    transition: background-color 0.25s ease, border-color 0.25s ease, color 0.25s ease;
+}
+
+/* Tab Button Styling */
+.tab-btn {
+    color: #94a3b8;
+    background-color: transparent;
+}
+
+.tab-btn:hover {
+    color: #f8fafc;
+    background-color: rgba(30, 41, 59, 0.5);
+}
+
+.tab-btn.active {
+    color: #38bdf8;
+    background-color: rgba(14, 165, 233, 0.12);
+    border: 1px solid rgba(56, 189, 248, 0.25);
+}
+
+/* Phase Step Animation States */
+.phase-step.active {
+    border-color: #06b6d4;
+    background-color: rgba(6, 182, 212, 0.08);
+}
+
+.phase-step.complete {
+    border-color: #10b981;
+    background-color: rgba(16, 185, 129, 0.06);
+}
+
+/* Custom Scrollbars */
+::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+}
+
+::-webkit-scrollbar-track {
+    background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+    background: #334155;
+    border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+    background: #475569;
+}
+
+/* ========================================================================== */
+/* LIGHT MODE THEME OVERRIDES                                                 */
+/* ========================================================================== */
+html.light {
+    color-scheme: light;
+}
+
+html.light body {
+    background-color: #f8fafc;
+    color: #0f172a;
+}
+
+html.light header {
+    background-color: rgba(255, 255, 255, 0.85);
+    border-color: #e2e8f0;
+}
+
+html.light nav {
+    background-color: rgba(241, 245, 249, 0.7);
+    border-color: #e2e8f0;
+}
+
+html.light .tab-btn {
+    color: #475569;
+}
+
+html.light .tab-btn:hover {
+    color: #0f172a;
+    background-color: rgba(226, 232, 240, 0.6);
+}
+
+html.light .tab-btn.active {
+    color: #0284c7;
+    background-color: rgba(2, 132, 199, 0.1);
+    border-color: rgba(2, 132, 199, 0.3);
+}
+
+html.light .bg-slate-900,
+html.light .bg-slate-900\/50,
+html.light .bg-slate-900\/60,
+html.light .bg-slate-900\/40 {
+    background-color: #ffffff !important;
+    border-color: #e2e8f0 !important;
+    box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.05), 0 2px 4px -2px rgba(0, 0, 0, 0.05);
+}
+
+html.light .bg-slate-950,
+html.light .bg-slate-950\/60,
+html.light .bg-slate-950\/80 {
+    background-color: #f1f5f9 !important;
+    border-color: #e2e8f0 !important;
+}
+
+html.light .border-slate-800,
+html.light .border-slate-800\/80,
+html.light .border-slate-800\/60,
+html.light .border-slate-700 {
+    border-color: #e2e8f0 !important;
+}
+
+html.light .text-white {
+    color: #0f172a !important;
+}
+
+html.light .text-slate-200 {
+    color: #1e293b !important;
+}
+
+html.light .text-slate-300 {
+    color: #334155 !important;
+}
+
+html.light .text-slate-400 {
+    color: #64748b !important;
+}
+
+html.light textarea#payloadEditor {
+    background-color: #f8fafc !important;
+    color: #0f172a !important;
+    border-color: #e2e8f0 !important;
+}
+
+html.light #dropZone {
+    background-color: #f8fafc !important;
+    border-color: #cbd5e1 !important;
+}
+
+html.light #dropZone:hover {
+    background-color: #f1f5f9 !important;
+    border-color: #0284c7 !important;
+}
+
+html.light .divide-slate-800\/60 > * {
+    border-color: #e2e8f0 !important;
+}
+
+html.light thead.bg-slate-950\/80 {
+    background-color: #f1f5f9 !important;
+    color: #475569 !important;
+}
+
+html.light #reportModal > div,
+html.light #addIocModal > div {
+    background-color: #ffffff !important;
+    border-color: #e2e8f0 !important;
+}
+

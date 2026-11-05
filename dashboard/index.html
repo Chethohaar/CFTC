@@ -1,0 +1,796 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Gatekeeper | CDN Edge Security & Forensic SOC</title>
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Tailwind Config for Dark/Light Mode -->
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        soc: {
+                            bg: '#090d16',
+                            card: '#111827',
+                            cardBorder: '#1f293d',
+                            accent: '#06b6d4',
+                            danger: '#ef4444',
+                            warning: '#f59e0b',
+                            success: '#10b981'
+                        }
+                    }
+                }
+            }
+        }
+    </script>
+    <!-- FontAwesome Icons -->
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+    <!-- AWS SDK for JavaScript (Browser Bundle) -->
+    <script src="https://sdk.amazonaws.com/js/aws-sdk-2.1583.0.min.js"></script>
+    <link rel="stylesheet" href="styles.css">
+</head>
+<body class="bg-slate-950 text-slate-100 transition-colors duration-300 font-sans min-h-screen flex flex-col">
+
+    <!-- Top Navigation Bar -->
+    <header class="sticky top-0 z-50 backdrop-blur-md bg-slate-950/80 border-b border-slate-800 px-6 py-3.5 flex items-center justify-between transition-colors duration-300">
+        <div class="flex items-center gap-3">
+            <div class="h-10 w-10 rounded-xl bg-gradient-to-tr from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20">
+                <i class="fa-solid fa-shield-halved text-white text-lg"></i>
+            </div>
+            <div>
+                <div class="flex items-center gap-2">
+                    <h1 class="font-bold text-lg tracking-tight text-white flex items-center gap-2">
+                        GATEKEEPER <span class="text-cyan-400 text-xs px-2 py-0.5 rounded-full bg-cyan-950/80 border border-cyan-800/60 font-mono font-medium">LIVE SOC</span>
+                    </h1>
+                </div>
+                <p class="text-xs text-slate-400">Zero-Trust Edge Asset Security & Forensic Routing</p>
+            </div>
+        </div>
+
+        <!-- Center System Telemetry & AWS Pipeline Indicator -->
+        <div class="hidden lg:flex items-center gap-3 text-xs font-mono">
+            <button onclick="openAwsSettingsModal()" id="awsStatusPill" class="flex items-center gap-2 px-3 py-1.5 rounded-full bg-slate-900 border border-slate-800 hover:border-cyan-500/50 transition-all cursor-pointer">
+                <span class="relative flex h-2 w-2">
+                    <span id="awsStatusPing" class="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75"></span>
+                    <span id="awsStatusDot" class="relative inline-flex rounded-full h-2 w-2 bg-amber-500"></span>
+                </span>
+                <span id="awsStatusText" class="text-slate-300">AWS: <strong class="text-amber-400">Configure Credentials</strong></span>
+                <i class="fa-solid fa-sliders text-slate-400 ml-1"></i>
+            </button>
+
+            <div class="flex items-center gap-2 px-3 py-1.5 rounded-full bg-slate-900 border border-slate-800">
+                <i class="fa-solid fa-bolt text-amber-400"></i>
+                <span class="text-slate-300">CloudFront OAC: <strong class="text-emerald-400">ENFORCED</strong></span>
+            </div>
+
+            <div class="flex items-center gap-2 px-3 py-1.5 rounded-full bg-slate-900 border border-slate-800">
+                <i class="fa-solid fa-clock text-cyan-400"></i>
+                <span class="text-slate-300">Lambda Latency: <strong class="text-cyan-400" id="latencyStat">-- ms</strong></span>
+            </div>
+        </div>
+
+        <!-- Right Action Controls -->
+        <div class="flex items-center gap-3">
+            <!-- AWS Settings Button -->
+            <button onclick="openAwsSettingsModal()" class="flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-800 bg-slate-900 hover:bg-slate-800 text-xs font-medium text-slate-200 transition-all shadow-sm" title="Configure AWS Credentials & S3 Bucket Settings">
+                <i class="fa-solid fa-key text-amber-400"></i>
+                <span class="hidden sm:inline">AWS Connect</span>
+            </button>
+
+            <!-- Theme Toggle Button -->
+            <button id="themeToggle" class="p-2.5 rounded-xl border border-slate-800 bg-slate-900 hover:bg-slate-800 text-slate-300 hover:text-white transition-all shadow-sm" title="Toggle Light/Dark Theme">
+                <i id="themeIcon" class="fa-solid fa-sun text-amber-400 text-sm"></i>
+            </button>
+
+            <!-- Edge Topology Pill -->
+            <button onclick="switchTab('topology')" class="flex items-center gap-2 text-xs font-medium px-3.5 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white transition-all shadow-md shadow-cyan-600/20">
+                <i class="fa-solid fa-network-wired"></i>
+                <span>Topology</span>
+            </button>
+        </div>
+    </header>
+
+    <!-- Sub-Header Tab Navigation -->
+    <nav class="bg-slate-900/60 border-b border-slate-800/80 px-6 py-2 flex items-center justify-between overflow-x-auto text-sm transition-colors duration-300">
+        <div class="flex items-center gap-2">
+            <button onclick="switchTab('scanner')" id="tabBtn-scanner" class="tab-btn active px-4 py-2 rounded-lg font-medium flex items-center gap-2 transition-all">
+                <i class="fa-solid fa-microscope text-cyan-400"></i>
+                <span>Live Ingest & Scanner</span>
+            </button>
+            <button onclick="switchTab('reports')" id="tabBtn-reports" class="tab-btn px-4 py-2 rounded-lg font-medium flex items-center gap-2 transition-all">
+                <i class="fa-solid fa-file-shield text-blue-400"></i>
+                <span>Forensic Incident Log</span>
+                <span id="reportCountBadge" class="text-xs px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 font-mono">0</span>
+            </button>
+            <button onclick="switchTab('quarantine')" id="tabBtn-quarantine" class="tab-btn px-4 py-2 rounded-lg font-medium flex items-center gap-2 transition-all">
+                <i class="fa-solid fa-radiation text-amber-400"></i>
+                <span>Quarantine & Analyst Review</span>
+                <span id="quarantineCountBadge" class="text-xs px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/30 font-mono">0</span>
+            </button>
+            <button onclick="switchTab('threatIntel')" id="tabBtn-threatIntel" class="tab-btn px-4 py-2 rounded-lg font-medium flex items-center gap-2 transition-all">
+                <i class="fa-solid fa-database text-rose-400"></i>
+                <span>Threat Intel IOCs</span>
+                <span id="iocCountBadge" class="text-xs px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300 border border-rose-500/30 font-mono">0</span>
+            </button>
+            <button onclick="switchTab('topology')" id="tabBtn-topology" class="tab-btn px-4 py-2 rounded-lg font-medium flex items-center gap-2 transition-all">
+                <i class="fa-solid fa-diagram-project text-emerald-400"></i>
+                <span>Pipeline Architecture</span>
+            </button>
+        </div>
+
+        <div class="text-xs text-slate-400 font-mono hidden md:flex items-center gap-2">
+            <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-slate-950 border border-slate-800">
+                <span class="h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
+                <span>Active Region: <strong id="headerRegionLabel" class="text-slate-200">ap-south-1</strong></span>
+            </span>
+        </div>
+    </nav>
+
+    <!-- Main Dynamic Content Container -->
+    <main class="flex-1 p-6 max-w-7xl w-full mx-auto space-y-6">
+
+        <!-- ============================================================== -->
+        <!-- TAB 1: LIVE INGEST SCANNER                                     -->
+        <!-- ============================================================== -->
+        <section id="tab-scanner" class="tab-content space-y-6">
+            
+            <!-- Upload Dropzone & Live Payload Preview Grid -->
+            <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                <!-- Dropzone & Actions (5 Cols) -->
+                <div class="lg:col-span-5 flex flex-col gap-4">
+                    <div id="dropZone" class="border-2 border-dashed border-slate-700 hover:border-cyan-500/80 rounded-2xl p-8 flex flex-col items-center justify-center text-center cursor-pointer transition-all bg-slate-900/40 hover:bg-slate-900/70 group min-h-[260px] relative overflow-hidden">
+                        <input type="file" id="fileInput" class="hidden" />
+                        <div class="h-16 w-16 rounded-2xl bg-cyan-950/60 border border-cyan-800/40 flex items-center justify-center text-cyan-400 group-hover:scale-110 group-hover:text-cyan-300 transition-all shadow-inner mb-3">
+                            <i class="fa-solid fa-cloud-arrow-up text-2xl"></i>
+                        </div>
+                        <h3 class="font-semibold text-slate-200 group-hover:text-cyan-400 transition-colors">Drag & Drop Any Asset Here</h3>
+                        <p class="text-xs text-slate-400 mt-1 max-w-xs">Uploads directly to your live S3 Ingest bucket for automated AWS Lambda inspection</p>
+                        <span class="mt-4 text-xs font-mono px-3 py-1 rounded-full bg-slate-800 text-slate-300 border border-slate-700">or browse from your computer</span>
+                    </div>
+
+                    <!-- File Details & Primary Actions (Shown when a file is selected) -->
+                    <div id="fileSelectedBar" class="hidden bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-3">
+                        <div class="flex items-center justify-between">
+                            <div class="flex items-center gap-3 overflow-hidden">
+                                <div class="h-10 w-10 rounded-xl bg-slate-800 flex items-center justify-center text-cyan-400">
+                                    <i id="selectedFileIcon" class="fa-regular fa-file-code text-lg"></i>
+                                </div>
+                                <div class="truncate">
+                                    <div id="selectedFileName" class="text-sm font-bold text-white truncate font-mono">asset.raw</div>
+                                    <div id="selectedFileSize" class="text-xs text-slate-400 font-mono">0 bytes</div>
+                                </div>
+                            </div>
+                            <button onclick="clearEditor()" class="text-slate-400 hover:text-white text-xs px-2 py-1 rounded" title="Remove File">
+                                <i class="fa-solid fa-xmark"></i>
+                            </button>
+                        </div>
+
+                        <!-- Action Buttons: Real AWS Ingest vs Local Preview -->
+                        <div class="grid grid-cols-1 gap-2 pt-1">
+                            <!-- Real AWS Ingest Trigger -->
+                            <button id="liveUploadBtn" onclick="dispatchToLiveAwsIngest()" class="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-cyan-600 via-blue-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 text-white font-bold text-xs tracking-wide shadow-lg shadow-cyan-600/30 flex items-center justify-center gap-2.5 transition-all">
+                                <i class="fa-solid fa-rocket text-sm"></i>
+                                <span>DISPATCH TO LIVE S3 INGEST PIPELINE</span>
+                            </button>
+
+                            <!-- Client-Side Instant Pre-flight -->
+                            <button onclick="executeClientPreviewScan()" class="w-full py-2 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-medium text-xs tracking-wide border border-slate-700 flex items-center justify-center gap-2 transition-all">
+                                <i class="fa-solid fa-magnifying-glass text-xs text-slate-400"></i>
+                                <span>Pre-flight Inspection (Instant Check)</span>
+                            </button>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Live Payload Preview Editor (7 Cols) -->
+                <div class="lg:col-span-7 bg-slate-900 border border-slate-800 rounded-2xl flex flex-col overflow-hidden shadow-xl">
+                    <div class="px-4 py-3 bg-slate-950/80 border-b border-slate-800 flex items-center justify-between">
+                        <div class="flex items-center gap-2">
+                            <span class="h-3 w-3 rounded-full bg-rose-500/80"></span>
+                            <span class="h-3 w-3 rounded-full bg-amber-500/80"></span>
+                            <span class="h-3 w-3 rounded-full bg-emerald-500/80"></span>
+                            <span class="ml-2 text-xs font-mono text-slate-400" id="previewFilename">No file selected</span>
+                        </div>
+                        <div class="text-xs font-mono text-slate-400 flex items-center gap-3">
+                            <span id="previewByteSize">0 bytes</span>
+                            <button onclick="clearEditor()" class="text-slate-400 hover:text-white transition-colors" title="Clear Code">
+                                <i class="fa-solid fa-trash-can"></i>
+                            </button>
+                        </div>
+                    </div>
+                    <textarea id="payloadEditor" placeholder="// Upload or drag & drop a file to inspect its code before dispatching to AWS S3 Ingest..." class="flex-1 w-full p-4 bg-slate-950/60 font-mono text-xs text-slate-300 resize-none focus:outline-none min-h-[260px] leading-relaxed"></textarea>
+                </div>
+            </div>
+
+            <!-- LIVE AWS PIPELINE TELEMETRY TRACKER (Visible during live run) -->
+            <div id="liveTrackerContainer" class="hidden bg-slate-900 border border-cyan-500/40 rounded-2xl p-6 space-y-4 shadow-2xl">
+                <div class="flex items-center justify-between border-b border-slate-800 pb-3">
+                    <div class="flex items-center gap-3">
+                        <span class="relative flex h-3 w-3">
+                            <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-cyan-400 opacity-75"></span>
+                            <span class="relative inline-flex rounded-full h-3 w-3 bg-cyan-500"></span>
+                        </span>
+                        <h3 class="text-sm font-bold text-white uppercase tracking-wider font-mono">
+                            Live AWS Pipeline Execution In Progress
+                        </h3>
+                    </div>
+                    <span id="liveTrackerTimer" class="text-xs font-mono text-cyan-400 font-bold">0.0s elapsed</span>
+                </div>
+
+                <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
+                    <!-- Step 1: Uploading -->
+                    <div id="liveStep-1" class="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
+                        <div class="flex items-center justify-between text-xs font-semibold">
+                            <span class="text-slate-400">1. S3 Ingest Upload</span>
+                            <i id="liveStepIcon-1" class="fa-solid fa-spinner fa-spin text-cyan-400"></i>
+                        </div>
+                        <p id="liveStepMsg-1" class="text-[11px] text-slate-300 font-mono">Uploading asset to S3 Ingest...</p>
+                    </div>
+
+                    <!-- Step 2: Lambda Trigger -->
+                    <div id="liveStep-2" class="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
+                        <div class="flex items-center justify-between text-xs font-semibold">
+                            <span class="text-slate-400">2. Lambda Event Trigger</span>
+                            <i id="liveStepIcon-2" class="fa-solid fa-clock text-slate-600"></i>
+                        </div>
+                        <p id="liveStepMsg-2" class="text-[11px] text-slate-500 font-mono">Awaiting s3:ObjectCreated trigger</p>
+                    </div>
+
+                    <!-- Step 3: DynamoDB Evidence -->
+                    <div id="liveStep-3" class="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
+                        <div class="flex items-center justify-between text-xs font-semibold">
+                            <span class="text-slate-400">3. DynamoDB Evidence</span>
+                            <i id="liveStepIcon-3" class="fa-solid fa-clock text-slate-600"></i>
+                        </div>
+                        <p id="liveStepMsg-3" class="text-[11px] text-slate-500 font-mono">Polling Evidence & Findings</p>
+                    </div>
+
+                    <!-- Step 4: Edge Routing -->
+                    <div id="liveStep-4" class="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
+                        <div class="flex items-center justify-between text-xs font-semibold">
+                            <span class="text-slate-400">4. Edge Enforcement</span>
+                            <i id="liveStepIcon-4" class="fa-solid fa-clock text-slate-600"></i>
+                        </div>
+                        <p id="liveStepMsg-4" class="text-[11px] text-slate-500 font-mono">Awaiting routing verdict</p>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Scan Verdict & Forensic Findings Container -->
+            <div id="scanVerdictCard" class="hidden space-y-6">
+                <!-- Verdict Header Banner -->
+                <div id="verdictBanner" class="p-6 rounded-2xl border flex flex-col md:flex-row items-start md:items-center justify-between gap-6 shadow-2xl transition-all">
+                    <div class="flex items-center gap-5">
+                        <!-- Risk Score Gauge -->
+                        <div class="relative flex items-center justify-center">
+                            <div id="scoreCircle" class="h-24 w-24 rounded-full border-4 flex flex-col items-center justify-center bg-slate-950/80 shadow-inner">
+                                <span id="verdictScore" class="text-3xl font-extrabold font-mono">0</span>
+                                <span class="text-[10px] text-slate-400 uppercase tracking-widest font-semibold">Risk Score</span>
+                            </div>
+                        </div>
+                        <div>
+                            <div class="flex items-center gap-3">
+                                <span id="verdictBadge" class="px-3 py-1 rounded-full text-xs font-bold font-mono tracking-wider uppercase">CLEAN</span>
+                                <span id="verdictSourceBadge" class="px-2.5 py-0.5 rounded-full text-[10px] font-mono bg-cyan-950 text-cyan-300 border border-cyan-800">AWS LIVE VERIFIED</span>
+                                <span id="verdictTime" class="text-xs text-slate-400 font-mono">Just now</span>
+                            </div>
+                            <h2 id="verdictTitle" class="text-xl font-bold mt-1.5 text-white">File Promoted to Production & CDN</h2>
+                            <p id="verdictExplanation" class="text-xs text-slate-300 mt-1 max-w-xl">Asset conforms to security policies.</p>
+                        </div>
+                    </div>
+
+                    <!-- Destination & CloudFront Link -->
+                    <div class="w-full md:w-auto bg-slate-950/60 border border-slate-800/80 rounded-xl p-4 flex flex-col gap-2 min-w-[280px]">
+                        <span class="text-[10px] uppercase font-mono tracking-wider text-slate-400 font-semibold">Enforcement Action:</span>
+                        <div id="verdictActionPill" class="text-xs font-semibold font-mono flex items-center gap-2">
+                            <i class="fa-solid fa-arrow-up-right-from-square"></i>
+                            <span id="verdictActionText">s3://production-bucket/</span>
+                        </div>
+                        <div id="verdictCdnStatus" class="text-[11px] font-mono text-slate-400 flex items-center justify-between pt-1 border-t border-slate-800">
+                            <div class="flex items-center gap-2">
+                                <i class="fa-solid fa-network-wired text-cyan-400"></i>
+                                <span>Edge CDN: <strong class="text-emerald-400">SYNCED</strong></span>
+                            </div>
+                            <a id="cloudFrontViewLink" href="#" target="_blank" class="hidden text-cyan-400 hover:text-cyan-300 underline font-semibold flex items-center gap-1">
+                                View Live <i class="fa-solid fa-arrow-up-right-from-square text-[10px]"></i>
+                            </a>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Forensic Breakdown Tabs (3 Cards) -->
+                <div class="grid grid-cols-1 md:grid-cols-3 gap-6">
+                    <!-- 1. Cryptographic Evidence -->
+                    <div class="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-3">
+                        <div class="flex items-center justify-between border-b border-slate-800 pb-2">
+                            <h4 class="text-xs font-semibold uppercase tracking-wider text-slate-300 font-mono flex items-center gap-2">
+                                <i class="fa-solid fa-fingerprint text-cyan-400"></i> Cryptographic Evidence
+                            </h4>
+                        </div>
+                        <div class="space-y-2 text-xs font-mono">
+                            <div>
+                                <span class="text-slate-400 text-[10px] uppercase">SHA-256 Fingerprint:</span>
+                                <div id="verdictSha256" class="text-[11px] text-cyan-300 break-all bg-slate-950 p-2 rounded-lg border border-slate-800 mt-0.5">...</div>
+                            </div>
+                            <div class="flex justify-between pt-1">
+                                <span class="text-slate-400">MD5:</span>
+                                <span id="verdictMd5" class="text-slate-200">...</span>
+                            </div>
+                            <div class="flex justify-between">
+                                <span class="text-slate-400">Detected Extension:</span>
+                                <span id="verdictExt" class="text-slate-200">...</span>
+                            </div>
+                            <div class="flex justify-between">
+                                <span class="text-slate-400">Payload Size:</span>
+                                <span id="verdictSize" class="text-slate-200">...</span>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- 2. Shannon Entropy & Threat Signals -->
+                    <div class="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-3">
+                        <div class="flex items-center justify-between border-b border-slate-800 pb-2">
+                            <h4 class="text-xs font-semibold uppercase tracking-wider text-slate-300 font-mono flex items-center gap-2">
+                                <i class="fa-solid fa-chart-line text-purple-400"></i> Entropy & Obfuscation
+                            </h4>
+                        </div>
+                        <div class="space-y-2 text-xs font-mono">
+                            <div class="flex items-center justify-between">
+                                <span class="text-slate-400">Shannon Entropy:</span>
+                                <span id="verdictEntropy" class="font-bold text-slate-200">0.0000 / 8.0</span>
+                            </div>
+                            <!-- Visual Entropy Bar -->
+                            <div class="w-full bg-slate-950 h-2 rounded-full overflow-hidden border border-slate-800">
+                                <div id="entropyBar" class="h-full bg-cyan-500 rounded-full transition-all" style="width: 20%"></div>
+                            </div>
+                            <div class="text-[10px] text-slate-400 flex justify-between">
+                                <span>Plaintext (3.5 - 5.3)</span>
+                                <span>Packed/Obfuscated (> 5.85)</span>
+                            </div>
+                            <div class="pt-2 border-t border-slate-800 flex justify-between">
+                                <span class="text-slate-400">Hex Escape Sequences:</span>
+                                <span id="verdictHexCount" class="text-slate-200">0</span>
+                            </div>
+                            <div class="flex justify-between">
+                                <span class="text-slate-400">Dynamic `eval()` Calls:</span>
+                                <span id="verdictEvalCount" class="text-slate-200">0</span>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- 3. Policy & Threat Findings List -->
+                    <div class="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-3">
+                        <div class="flex items-center justify-between border-b border-slate-800 pb-2">
+                            <h4 class="text-xs font-semibold uppercase tracking-wider text-slate-300 font-mono flex items-center gap-2">
+                                <i class="fa-solid fa-list-check text-amber-400"></i> Rules & Violations
+                            </h4>
+                            <span id="verdictViolationsCount" class="text-xs px-2 py-0.5 rounded-full bg-slate-800 font-mono text-slate-300">0</span>
+                        </div>
+                        <ul id="verdictFindingsList" class="space-y-1.5 text-xs font-mono max-h-40 overflow-y-auto pr-1">
+                            <li class="text-emerald-400 flex items-center gap-2">
+                                <i class="fa-regular fa-circle-check"></i> Clean static asset verified.
+                            </li>
+                        </ul>
+                    </div>
+                </div>
+            </div>
+
+        </section>
+
+        <!-- ============================================================== -->
+        <!-- TAB 2: FORENSIC INCIDENT LOG                                   -->
+        <!-- ============================================================== -->
+        <section id="tab-reports" class="tab-content hidden space-y-6">
+            <div class="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                <div>
+                    <h2 class="text-lg font-bold text-white flex items-center gap-2">
+                        <i class="fa-solid fa-file-shield text-blue-400"></i> Forensic Incident Log & Audit Trail
+                    </h2>
+                    <p class="text-xs text-slate-400">Live synchronized with AWS DynamoDB Evidence Table</p>
+                </div>
+                <div class="flex items-center gap-2">
+                    <button onclick="syncEvidenceFromDynamoDB()" class="px-3.5 py-1.5 text-xs rounded-xl bg-cyan-600/20 hover:bg-cyan-600/40 text-cyan-300 border border-cyan-500/30 transition-all flex items-center gap-1.5">
+                        <i class="fa-solid fa-arrows-rotate"></i> Sync from DynamoDB
+                    </button>
+                    <button onclick="clearAuditLog()" class="px-3 py-1.5 text-xs rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition-all flex items-center gap-1.5">
+                        <i class="fa-solid fa-broom"></i> Clear Local
+                    </button>
+                    <button onclick="exportAuditLogJson()" class="px-3 py-1.5 text-xs rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white font-medium transition-all flex items-center gap-1.5 shadow-md shadow-cyan-600/20">
+                        <i class="fa-solid fa-download"></i> Export JSON
+                    </button>
+                </div>
+            </div>
+
+            <!-- Reports Table -->
+            <div class="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-xl">
+                <div class="overflow-x-auto">
+                    <table class="w-full text-left text-xs font-mono">
+                        <thead class="bg-slate-950/80 text-slate-400 uppercase text-[11px] border-b border-slate-800">
+                            <tr>
+                                <th class="p-4">Timestamp</th>
+                                <th class="p-4">Asset Name</th>
+                                <th class="p-4">SHA-256 Fingerprint</th>
+                                <th class="p-4 text-center">Risk Score</th>
+                                <th class="p-4">Verdict / Route</th>
+                                <th class="p-4 text-right">Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody id="auditTableBody" class="divide-y divide-slate-800/60 text-slate-300">
+                            <!-- Injected dynamically via app.js -->
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </section>
+
+        <!-- ============================================================== -->
+        <!-- TAB 3: QUARANTINE & ANALYST REVIEW                             -->
+        <!-- ============================================================== -->
+        <section id="tab-quarantine" class="tab-content hidden space-y-6">
+            <div class="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                <div>
+                    <h2 class="text-lg font-bold text-white flex items-center gap-2">
+                        <i class="fa-solid fa-radiation text-amber-400"></i> Quarantined Assets & Security Review
+                    </h2>
+                    <p class="text-xs text-slate-400">Live synchronized with AWS DynamoDB Quarantine Cases Table</p>
+                </div>
+                <div class="flex items-center gap-2">
+                    <button onclick="syncQuarantineFromDynamoDB()" class="px-3.5 py-1.5 text-xs rounded-xl bg-amber-500/20 hover:bg-amber-500/40 text-amber-300 border border-amber-500/30 transition-all flex items-center gap-1.5">
+                        <i class="fa-solid fa-arrows-rotate"></i> Refresh from DynamoDB
+                    </button>
+                    <div class="text-xs font-mono bg-amber-500/10 border border-amber-500/30 text-amber-300 px-3 py-1.5 rounded-xl flex items-center gap-2">
+                        <i class="fa-solid fa-lock"></i>
+                        <span>Edge Block Enforced</span>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Quarantine Cards Container -->
+            <div id="quarantineCardsList" class="grid grid-cols-1 md:grid-cols-2 gap-6">
+                <!-- Dynamically populated via app.js -->
+            </div>
+        </section>
+
+        <!-- ============================================================== -->
+        <!-- TAB 4: THREAT INTEL IOCs (DYNAMODB)                             -->
+        <!-- ============================================================== -->
+        <section id="tab-threatIntel" class="tab-content hidden space-y-6">
+            <div class="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                <div>
+                    <h2 class="text-lg font-bold text-white flex items-center gap-2">
+                        <i class="fa-solid fa-database text-rose-400"></i> Threat Intelligence & IOC Feed
+                    </h2>
+                    <p class="text-xs text-slate-400">Live synchronized with AWS DynamoDB Threat Intel IOCs Table</p>
+                </div>
+                <div class="flex items-center gap-2">
+                    <button onclick="syncIocsFromDynamoDB()" class="px-3.5 py-1.5 text-xs rounded-xl bg-rose-500/20 hover:bg-rose-500/40 text-rose-300 border border-rose-500/30 transition-all flex items-center gap-1.5">
+                        <i class="fa-solid fa-arrows-rotate"></i> Sync from DynamoDB
+                    </button>
+                    <!-- Manual Add IOC Button -->
+                    <button onclick="openAddIocModal()" class="px-3.5 py-1.5 text-xs rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-medium transition-all flex items-center gap-1.5 shadow-md shadow-rose-600/20">
+                        <i class="fa-solid fa-plus"></i> Add Threat IOC
+                    </button>
+                </div>
+            </div>
+
+            <!-- Threat Intel Table -->
+            <div class="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-xl">
+                <div class="overflow-x-auto">
+                    <table class="w-full text-left text-xs font-mono">
+                        <thead class="bg-slate-950/80 text-slate-400 uppercase text-[11px] border-b border-slate-800">
+                            <tr>
+                                <th class="p-4">Type</th>
+                                <th class="p-4">IOC Value (Hash / Signature)</th>
+                                <th class="p-4">Threat Family</th>
+                                <th class="p-4">First Detected</th>
+                                <th class="p-4 text-center">Confidence</th>
+                                <th class="p-4 text-right">Status</th>
+                            </tr>
+                        </thead>
+                        <tbody id="threatIntelTableBody" class="divide-y divide-slate-800/60 text-slate-300">
+                            <!-- Injected dynamically via app.js -->
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </section>
+
+        <!-- ============================================================== -->
+        <!-- TAB 5: ARCHITECTURE & EDGE TOPOLOGY                            -->
+        <!-- ============================================================== -->
+        <section id="tab-topology" class="tab-content hidden space-y-6">
+            <div>
+                <h2 class="text-lg font-bold text-white flex items-center gap-2">
+                    <i class="fa-solid fa-diagram-project text-emerald-400"></i> Live Edge Security Topology
+                </h2>
+                <p class="text-xs text-slate-400">Interactive architecture map of AWS S3, Lambda, DynamoDB, SNS, and CloudFront CDN</p>
+            </div>
+
+            <!-- Architecture Diagram Container -->
+            <div class="bg-slate-900 border border-slate-800 rounded-2xl p-8 relative overflow-hidden shadow-2xl">
+                <div class="grid grid-cols-1 md:grid-cols-5 gap-6 items-center text-center">
+                    
+                    <!-- 1. Ingest Origin -->
+                    <div class="bg-slate-950 border border-slate-800 p-5 rounded-2xl flex flex-col items-center gap-3">
+                        <div class="h-12 w-12 rounded-xl bg-blue-500/10 border border-blue-500/30 text-blue-400 flex items-center justify-center text-xl">
+                            <i class="fa-solid fa-code-commit"></i>
+                        </div>
+                        <div>
+                            <div class="font-bold text-sm text-slate-200">Dashboard / CI/CD</div>
+                            <div class="text-[11px] text-slate-400 font-mono mt-0.5">Asset Ingestion</div>
+                        </div>
+                        <div class="text-[10px] font-mono text-cyan-400 bg-cyan-950/40 px-2 py-0.5 rounded border border-cyan-800/30">
+                            Live S3 PutObject
+                        </div>
+                    </div>
+
+                    <!-- Flow Arrow -->
+                    <div class="hidden md:flex flex-col items-center justify-center text-slate-600">
+                        <i class="fa-solid fa-arrow-right-long text-2xl text-slate-500 animate-pulse"></i>
+                    </div>
+
+                    <!-- 2. S3 Ingest Bucket -->
+                    <div class="bg-slate-950 border border-slate-800 p-5 rounded-2xl flex flex-col items-center gap-3">
+                        <div class="h-12 w-12 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-400 flex items-center justify-center text-xl">
+                            <i class="fa-solid fa-bucket"></i>
+                        </div>
+                        <div>
+                            <div class="font-bold text-sm text-slate-200">S3 Ingest Bucket</div>
+                            <div class="text-[11px] text-slate-400 font-mono mt-0.5" id="topoIngestBucketName">Awaiting Configuration</div>
+                        </div>
+                        <div class="text-[10px] font-mono text-amber-400 bg-amber-950/40 px-2 py-0.5 rounded border border-amber-800/30">
+                            s3:ObjectCreated:*
+                        </div>
+                    </div>
+
+                    <!-- Flow Arrow -->
+                    <div class="hidden md:flex flex-col items-center justify-center text-slate-600">
+                        <i class="fa-solid fa-arrow-right-long text-2xl text-slate-500 animate-pulse"></i>
+                    </div>
+
+                    <!-- 3. Lambda Gatekeeper -->
+                    <div class="bg-slate-950 border-2 border-cyan-500/80 p-5 rounded-2xl flex flex-col items-center gap-3 shadow-lg shadow-cyan-500/10">
+                        <div class="h-12 w-12 rounded-xl bg-cyan-500/20 border border-cyan-400/50 text-cyan-300 flex items-center justify-center text-xl">
+                            <i class="fa-solid fa-shield-halved"></i>
+                        </div>
+                        <div>
+                            <div class="font-bold text-sm text-white">Lambda Gatekeeper</div>
+                            <div class="text-[11px] text-cyan-400 font-mono mt-0.5">4-Phase Inspection Engine</div>
+                        </div>
+                        <div class="text-[10px] font-mono text-emerald-400 bg-emerald-950/40 px-2 py-0.5 rounded border border-emerald-800/30">
+                            Python 3.12 (Mumbai)
+                        </div>
+                    </div>
+                </div>
+
+                <!-- 3 Routing Paths Split -->
+                <div class="mt-8 pt-8 border-t border-slate-800 grid grid-cols-1 md:grid-cols-3 gap-6">
+                    <!-- Clean Branch -->
+                    <div class="bg-emerald-950/20 border border-emerald-500/30 p-5 rounded-2xl space-y-3">
+                        <div class="flex items-center gap-2 text-emerald-400 font-bold text-xs uppercase font-mono">
+                            <i class="fa-regular fa-circle-check"></i> Clean Path (Score 0 - 29)
+                        </div>
+                        <p class="text-xs text-slate-300">File promoted to <strong id="topoProdBucketName">S3 Production Bucket</strong>. CloudFront invalidation triggered for immediate edge cache refresh.</p>
+                        <div class="text-[11px] font-mono text-emerald-300 bg-emerald-950/50 p-2 rounded-lg border border-emerald-800/50">
+                            CloudFront CDN Edge Serving Active
+                        </div>
+                    </div>
+
+                    <!-- Suspicious Branch -->
+                    <div class="bg-amber-950/20 border border-amber-500/30 p-5 rounded-2xl space-y-3">
+                        <div class="flex items-center gap-2 text-amber-400 font-bold text-xs uppercase font-mono">
+                            <i class="fa-solid fa-triangle-exclamation"></i> Suspicious Path (Score 30 - 69)
+                        </div>
+                        <p class="text-xs text-slate-300">File isolated in <strong id="topoQuarantineBucketName">S3 Quarantine Bucket</strong>. Case opened in DynamoDB for analyst review. SNS email dispatched.</p>
+                        <div class="text-[11px] font-mono text-amber-300 bg-amber-950/50 p-2 rounded-lg border border-amber-800/50">
+                            Awaiting Analyst Approval
+                        </div>
+                    </div>
+
+                    <!-- Malicious Branch -->
+                    <div class="bg-rose-950/20 border border-rose-500/30 p-5 rounded-2xl space-y-3">
+                        <div class="flex items-center gap-2 text-rose-400 font-bold text-xs uppercase font-mono">
+                            <i class="fa-solid fa-skull"></i> Malicious Path (Score 70 - 100)
+                        </div>
+                        <p class="text-xs text-slate-300">Blocked permanently! Archived in quarantine/blocked/. SHA-256 ingested into Threat Intel. High-priority SNS email sent.</p>
+                        <div class="text-[11px] font-mono text-rose-300 bg-rose-950/50 p-2 rounded-lg border border-rose-800/50">
+                            CDN Origin Cache Protected (Zero Outage)
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+    </main>
+
+    <!-- ============================================================== -->
+    <!-- MODAL 1: AWS CONNECTION SETTINGS                               -->
+    <!-- ============================================================== -->
+    <div id="awsSettingsModal" class="hidden fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+        <div class="bg-slate-900 border border-slate-800 rounded-3xl max-w-xl w-full shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
+            <div class="px-6 py-4 bg-slate-950 border-b border-slate-800 flex items-center justify-between">
+                <div class="flex items-center gap-2.5">
+                    <i class="fa-solid fa-key text-amber-400"></i>
+                    <h3 class="font-bold text-white text-sm font-mono">AWS Live Pipeline Connection</h3>
+                </div>
+                <button onclick="closeAwsSettingsModal()" class="text-slate-400 hover:text-white">
+                    <i class="fa-solid fa-xmark text-lg"></i>
+                </button>
+            </div>
+            
+            <div class="p-6 space-y-4 overflow-y-auto text-xs font-mono">
+                <div class="bg-cyan-950/30 border border-cyan-800/40 p-3 rounded-xl text-slate-300 leading-relaxed">
+                    Configure your AWS credentials and S3 bucket identifiers. These are stored locally in your browser to power direct live S3 Ingest uploads and real-time DynamoDB telemetry.
+                </div>
+
+                <div class="grid grid-cols-2 gap-3">
+                    <div class="col-span-2">
+                        <label class="text-slate-400 block mb-1">AWS Access Key ID</label>
+                        <input type="text" id="cfgAccessKey" placeholder="AKIA..." class="w-full bg-slate-950 border border-slate-800 rounded-xl p-2.5 text-slate-200 focus:outline-none focus:border-cyan-500 font-mono" />
+                    </div>
+                    <div class="col-span-2">
+                        <label class="text-slate-400 block mb-1">AWS Secret Access Key</label>
+                        <input type="password" id="cfgSecretKey" placeholder="wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY" class="w-full bg-slate-950 border border-slate-800 rounded-xl p-2.5 text-slate-200 focus:outline-none focus:border-cyan-500 font-mono" />
+                    </div>
+                    <div>
+                        <label class="text-slate-400 block mb-1">AWS Region</label>
+                        <input type="text" id="cfgRegion" placeholder="ap-south-1" class="w-full bg-slate-950 border border-slate-800 rounded-xl p-2.5 text-slate-200 focus:outline-none focus:border-cyan-500 font-mono" />
+                    </div>
+                    <div>
+                        <label class="text-slate-400 block mb-1">CloudFront Domain (Optional)</label>
+                        <input type="text" id="cfgCloudFrontDomain" placeholder="d111111abcdef8.cloudfront.net" class="w-full bg-slate-950 border border-slate-800 rounded-xl p-2.5 text-slate-200 focus:outline-none focus:border-cyan-500 font-mono" />
+                    </div>
+                </div>
+
+                <div class="border-t border-slate-800 pt-3 space-y-3">
+                    <span class="text-slate-400 font-semibold block text-[11px] uppercase">Your S3 Bucket Names</span>
+                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        <div>
+                            <label class="text-slate-400 block mb-1 text-[10px]">Ingest Bucket</label>
+                            <input type="text" id="cfgIngestBucket" placeholder="your-ingest-bucket" class="w-full bg-slate-950 border border-slate-800 rounded-xl p-2 text-slate-200 text-xs font-mono" />
+                        </div>
+                        <div>
+                            <label class="text-slate-400 block mb-1 text-[10px]">Production Bucket</label>
+                            <input type="text" id="cfgProdBucket" placeholder="your-prod-bucket" class="w-full bg-slate-950 border border-slate-800 rounded-xl p-2 text-slate-200 text-xs font-mono" />
+                        </div>
+                        <div>
+                            <label class="text-slate-400 block mb-1 text-[10px]">Quarantine Bucket</label>
+                            <input type="text" id="cfgQuarantineBucket" placeholder="your-quarantine-bucket" class="w-full bg-slate-950 border border-slate-800 rounded-xl p-2 text-slate-200 text-xs font-mono" />
+                        </div>
+                    </div>
+                </div>
+
+                <!-- CORS Notice & Quick Link -->
+                <div class="bg-amber-950/20 border border-amber-500/30 p-3 rounded-xl flex items-center justify-between">
+                    <span class="text-[11px] text-amber-300">Need help enabling S3 browser uploads (CORS)?</span>
+                    <button onclick="openCorsGuideModal()" class="text-xs text-amber-400 hover:underline font-bold">View 1-Click CORS Policy</button>
+                </div>
+            </div>
+
+            <div class="px-6 py-3.5 bg-slate-950 border-t border-slate-800 flex items-center justify-between">
+                <button onclick="testAwsConnection()" id="testConnBtn" class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition-all flex items-center gap-1.5">
+                    <i class="fa-solid fa-plug"></i> Test Connection
+                </button>
+                <div class="flex items-center gap-2">
+                    <button onclick="closeAwsSettingsModal()" class="px-4 py-2 rounded-xl bg-slate-800 text-slate-300 text-xs hover:bg-slate-700">Cancel</button>
+                    <button onclick="saveAwsSettings()" class="px-4 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white font-medium text-xs shadow-md shadow-cyan-600/20">Save & Connect</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- ============================================================== -->
+    <!-- MODAL 2: S3 CORS SETUP GUIDE                                   -->
+    <!-- ============================================================== -->
+    <div id="corsGuideModal" class="hidden fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+        <div class="bg-slate-900 border border-slate-800 rounded-3xl max-w-lg w-full shadow-2xl overflow-hidden">
+            <div class="px-6 py-4 bg-slate-950 border-b border-slate-800 flex items-center justify-between">
+                <div class="flex items-center gap-2">
+                    <i class="fa-solid fa-code text-cyan-400"></i>
+                    <h3 class="font-bold text-white text-sm font-mono">S3 Ingest Bucket CORS Setup</h3>
+                </div>
+                <button onclick="closeCorsGuideModal()" class="text-slate-400 hover:text-white">
+                    <i class="fa-solid fa-xmark"></i>
+                </button>
+            </div>
+            <div class="p-6 space-y-3 text-xs font-mono">
+                <p class="text-slate-300 leading-relaxed">
+                    To allow web browsers to upload directly to your S3 Ingest bucket:
+                </p>
+                <ol class="list-decimal list-inside space-y-1 text-slate-400 pl-1">
+                    <li>Go to AWS S3 Console $\rightarrow$ Click your <strong>Ingest Bucket</strong>.</li>
+                    <li>Click the <strong>Permissions</strong> tab.</li>
+                    <li>Scroll down to <strong>Cross-origin resource sharing (CORS)</strong> $\rightarrow$ Click <strong>Edit</strong>.</li>
+                    <li>Paste this exact JSON and save:</li>
+                </ol>
+                <div class="relative bg-slate-950 p-3 rounded-xl border border-slate-800">
+                    <pre class="text-[11px] text-cyan-300 overflow-x-auto leading-relaxed" id="corsJsonCode">[
+  {
+    "AllowedHeaders": ["*"],
+    "AllowedMethods": ["GET", "PUT", "POST", "HEAD"],
+    "AllowedOrigins": ["*"],
+    "ExposeHeaders": ["ETag"]
+  }
+]</pre>
+                    <button onclick="copyCorsJson()" class="absolute top-2 right-2 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-[10px] text-slate-300">
+                        <i class="fa-solid fa-copy mr-1"></i> Copy
+                    </button>
+                </div>
+            </div>
+            <div class="px-6 py-3 bg-slate-950 border-t border-slate-800 flex justify-end">
+                <button onclick="closeCorsGuideModal()" class="px-4 py-1.5 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white font-medium text-xs">Done</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ============================================================== -->
+    <!-- MODAL 3: FORENSIC INCIDENT REPORT                              -->
+    <!-- ============================================================== -->
+    <div id="reportModal" class="hidden fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+        <div class="bg-slate-900 border border-slate-800 rounded-3xl max-w-3xl w-full max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
+            <div class="px-6 py-4 bg-slate-950 border-b border-slate-800 flex items-center justify-between">
+                <div class="flex items-center gap-2.5">
+                    <i class="fa-solid fa-file-invoice text-cyan-400"></i>
+                    <h3 class="font-bold text-white text-sm font-mono">Forensic Incident Report</h3>
+                </div>
+                <button onclick="closeReportModal()" class="text-slate-400 hover:text-white transition-colors">
+                    <i class="fa-solid fa-xmark text-lg"></i>
+                </button>
+            </div>
+            <div id="modalReportContent" class="p-6 overflow-y-auto space-y-5 text-xs font-mono">
+                <!-- Dynamically populated via app.js -->
+            </div>
+            <div class="px-6 py-3.5 bg-slate-950 border-t border-slate-800 flex items-center justify-between">
+                <span class="text-[11px] text-slate-400 font-mono">Gatekeeper Security Incident Response</span>
+                <button onclick="closeReportModal()" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-medium text-xs transition-all">Close Report</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ============================================================== -->
+    <!-- MODAL 4: MANUAL ADD IOC                                        -->
+    <!-- ============================================================== -->
+    <div id="addIocModal" class="hidden fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+        <div class="bg-slate-900 border border-slate-800 rounded-3xl max-w-md w-full shadow-2xl overflow-hidden">
+            <div class="px-6 py-4 bg-slate-950 border-b border-slate-800 flex items-center justify-between">
+                <div class="flex items-center gap-2">
+                    <i class="fa-solid fa-shield-virus text-rose-400"></i>
+                    <h3 class="font-bold text-white text-sm font-mono">Register New Threat IOC</h3>
+                </div>
+                <button onclick="closeAddIocModal()" class="text-slate-400 hover:text-white">
+                    <i class="fa-solid fa-xmark"></i>
+                </button>
+            </div>
+            <div class="p-6 space-y-4 text-xs font-mono">
+                <div>
+                    <label class="text-slate-400 block mb-1">IOC Type</label>
+                    <select id="newIocType" class="w-full bg-slate-950 border border-slate-800 rounded-xl p-2.5 text-slate-200 focus:outline-none focus:border-rose-500">
+                        <option value="SHA256">SHA-256 Hash</option>
+                        <option value="DOMAIN">Malicious Domain / Endpoint</option>
+                        <option value="SIGNATURE">Web Shell Signature Pattern</option>
+                    </select>
+                </div>
+                <div>
+                    <label class="text-slate-400 block mb-1">Indicator Value</label>
+                    <input type="text" id="newIocValue" placeholder="e.g. 5e884898da28047151d0e56f8dc62927..." class="w-full bg-slate-950 border border-slate-800 rounded-xl p-2.5 text-slate-200 focus:outline-none focus:border-rose-500" />
+                </div>
+                <div>
+                    <label class="text-slate-400 block mb-1">Threat Family / Name</label>
+                    <input type="text" id="newIocName" placeholder="e.g. PHP.Backdoor.C99Shell" class="w-full bg-slate-950 border border-slate-800 rounded-xl p-2.5 text-slate-200 focus:outline-none focus:border-rose-500" />
+                </div>
+            </div>
+            <div class="px-6 py-3.5 bg-slate-950 border-t border-slate-800 flex items-center justify-end gap-2">
+                <button onclick="closeAddIocModal()" class="px-4 py-2 rounded-xl bg-slate-800 text-slate-300 text-xs hover:bg-slate-700">Cancel</button>
+                <button onclick="saveNewIoc()" class="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-medium text-xs shadow-md shadow-rose-600/20">Save Indicator</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Application Script -->
+    <script src="app.js"></script>
+</body>
+</html>

