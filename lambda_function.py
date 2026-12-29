@@ -353,39 +353,31 @@ def calculate_risk_classification(integrity_results: dict, threat_results: dict)
 def handle_clean_path(ingest_bucket: str, s3_key: str, metadata: dict, risk_report: dict) -> dict:
     logger.info(f"[Enforcer] Routing {s3_key} to CLEAN path -> Promotion to {PROD_BUCKET}")
 
-    # Copy to Production S3
-    s3_client.copy_object(
+    # 1. Stamp Gatekeeper Seal of Approval BEFORE copying to Production
+    #    (Prevents Origin Tamper Guard from flagging legitimate promotions)
+    _write_origin_seal(s3_key, metadata["file_hash"])
+
+    # 2. Copy to Production S3
+    copy_res = s3_client.copy_object(
         CopySource={"Bucket": ingest_bucket, "Key": s3_key},
         Bucket=PROD_BUCKET,
         Key=s3_key,
         MetadataDirective="COPY"
     )
+    prod_version_id = copy_res.get("VersionId")
 
-    # Delete from Ingest
+    # 3. Delete from Ingest
     s3_client.delete_object(Bucket=ingest_bucket, Key=s3_key)
 
-    # Invalidate CloudFront (if configured)
-    invalidation_id = None
-    if CLOUDFRONT_DISTRIBUTION_ID and CLOUDFRONT_DISTRIBUTION_ID not in ["PENDING", "NONE", ""]:
-        try:
-            inv_path = f"/{s3_key}" if not s3_key.startswith("/") else s3_key
-            inv_res = cloudfront_client.create_invalidation(
-                DistributionId=CLOUDFRONT_DISTRIBUTION_ID,
-                InvalidationBatch={
-                    "Paths": {"Quantity": 1, "Items": [inv_path]},
-                    "CallerReference": f"gatekeeper-{int(time.time())}-{uuid.uuid4().hex[:6]}"
-                }
-            )
-            invalidation_id = inv_res.get("Invalidation", {}).get("Id")
-            logger.info(f"[Enforcer] CloudFront cache invalidation triggered: {invalidation_id}")
-        except Exception as e:
-            logger.warning(f"[Enforcer] CloudFront invalidation skipped: {str(e)}")
+    # 4. Invalidate CloudFront (if configured)
+    invalidation_id = _invalidate_cloudfront_path(s3_key)
 
-    _update_evidence_record(metadata["file_hash"], "PROMOTED_CLEAN", risk_report)
+    _update_evidence_record(metadata["file_hash"], "PROMOTED_CLEAN", risk_report, timestamp=metadata["timestamp"])
 
     return {
         "status": "PROMOTED",
         "destination": f"s3://{PROD_BUCKET}/{s3_key}",
+        "version_id": prod_version_id,
         "invalidation_id": invalidation_id
     }
 
@@ -425,7 +417,7 @@ def handle_suspicious_path(ingest_bucket: str, s3_key: str, metadata: dict, risk
     except Exception as e:
         logger.warning(f"[Enforcer] DynamoDB cases write skipped: {str(e)}")
 
-    _update_evidence_record(metadata["file_hash"], "QUARANTINED_SUSPICIOUS", risk_report, case_id=case_id)
+    _update_evidence_record(metadata["file_hash"], "QUARANTINED_SUSPICIOUS", risk_report, case_id=case_id, timestamp=metadata["timestamp"])
 
     _send_sns_alert(
         subject=f"[GATEKEEPER ALERT] Suspicious Upload Quarantined ({case_id})",
@@ -477,7 +469,7 @@ def handle_malicious_path(ingest_bucket: str, s3_key: str, metadata: dict, risk_
     except Exception as e:
         logger.warning(f"[Enforcer] Threat Intel write skipped: {str(e)}")
 
-    _update_evidence_record(file_hash, "BLOCKED_MALICIOUS", risk_report)
+    _update_evidence_record(file_hash, "BLOCKED_MALICIOUS", risk_report, timestamp=metadata["timestamp"])
 
     _send_sns_alert(
         subject=f"[CRITICAL SECURITY ALERT] Malicious Deployment Blocked: {filename}",
@@ -500,23 +492,120 @@ def handle_malicious_path(ingest_bucket: str, s3_key: str, metadata: dict, risk_
     }
 
 
-def _update_evidence_record(file_hash: str, status: str, risk_report: dict, case_id: str = None):
+def _update_evidence_record(file_hash: str, status: str, risk_report: dict, case_id: str = None, timestamp: int = None):
     try:
         table = dynamodb.Table(DYNAMODB_EVIDENCE_TABLE)
-        expr = "SET #s = :status, risk_score = :score, findings = :findings"
+        expr = "SET #s = :status, risk_score = :score, findings = :findings, entropy = :entropy"
         names = {"#s": "status"}
-        vals = {":status": status, ":score": risk_report["risk_score"], ":findings": risk_report["findings"]}
+        vals = {
+            ":status": status,
+            ":score": risk_report["risk_score"],
+            ":findings": risk_report["findings"],
+            ":entropy": str(risk_report.get("entropy", 0.0))
+        }
         if case_id:
             expr += ", case_id = :cid"
             vals[":cid"] = case_id
         table.update_item(
-            Key={"file_hash": file_hash, "timestamp": int(time.time())},
+            Key={"file_hash": file_hash, "timestamp": timestamp if timestamp is not None else int(time.time())},
             UpdateExpression=expr,
             ExpressionAttributeNames=names,
             ExpressionAttributeValues=vals
         )
     except Exception as e:
         logger.debug(f"[Enforcer] Evidence record update skipped: {str(e)}")
+
+
+def _invalidate_cloudfront_path(s3_key: str) -> str:
+    """Invalidates a single path in CloudFront CDN edge cache."""
+    if not CLOUDFRONT_DISTRIBUTION_ID or CLOUDFRONT_DISTRIBUTION_ID in ["PENDING", "NONE", ""]:
+        return None
+    try:
+        inv_path = f"/{s3_key}" if not s3_key.startswith("/") else s3_key
+        inv_res = cloudfront_client.create_invalidation(
+            DistributionId=CLOUDFRONT_DISTRIBUTION_ID,
+            InvalidationBatch={
+                "Paths": {"Quantity": 1, "Items": [inv_path]},
+                "CallerReference": f"gatekeeper-{int(time.time())}-{uuid.uuid4().hex[:6]}"
+            }
+        )
+        invalidation_id = inv_res.get("Invalidation", {}).get("Id")
+        logger.info(f"[Enforcer] CloudFront cache invalidation triggered: {invalidation_id}")
+        return invalidation_id
+    except Exception as e:
+        logger.warning(f"[Enforcer] CloudFront invalidation skipped: {str(e)}")
+        return None
+
+
+def _write_origin_seal(s3_key: str, approved_sha256: str):
+    """Writes Gatekeeper's cryptographic Seal of Approval for a Production asset."""
+    try:
+        ioc_table = dynamodb.Table(DYNAMODB_IOC_TABLE)
+        ioc_table.put_item(
+            Item={
+                "ioc_type": "SEAL",
+                "ioc_value": s3_key,
+                "approved_sha256": approved_sha256,
+                "approved_at": int(time.time()),
+                "threat_name": "Gatekeeper Approved Production Seal"
+            }
+        )
+        logger.info(f"[OriginSeal] Seal stamped for {s3_key} -> {approved_sha256[:12]}...")
+    except Exception as e:
+        logger.warning(f"[OriginSeal] Failed to write origin seal: {str(e)}")
+
+
+def _rollback_prod_object_version(s3_key: str, quarantine_prefix: str, reason: str, quarantine_key_override: str = None) -> dict:
+    """Quarantines the current Production object version and rolls back via S3 Versioning."""
+    filename = s3_key.split("/")[-1]
+    now_ts = int(time.time())
+
+    # 1. Fetch current (bad/tampered) object + VersionId from Production S3
+    resp = s3_client.get_object(Bucket=PROD_BUCKET, Key=s3_key)
+    bad_bytes = resp["Body"].read()
+    bad_sha256 = hashlib.sha256(bad_bytes).hexdigest()
+    bad_version_id = resp.get("VersionId")
+
+    # 2. Quarantine the offending version for forensics
+    quarantine_key = quarantine_key_override or f"quarantine/{quarantine_prefix}/{now_ts}_{bad_sha256[:10]}/{filename}"
+    s3_client.put_object(
+        Bucket=QUARANTINE_BUCKET,
+        Key=quarantine_key,
+        Body=bad_bytes,
+        Metadata={"reason": reason[:200], "original_key": s3_key}
+    )
+
+    # 3. Roll back Production S3 by deleting the offending VersionId
+    rolled_back_to_version = None
+    if bad_version_id and bad_version_id != "null":
+        s3_client.delete_object(Bucket=PROD_BUCKET, Key=s3_key, VersionId=bad_version_id)
+        logger.warning(f"[Rollback] Deleted offending version {bad_version_id} of {s3_key}")
+
+        # Check if a prior clean version is now active and restore its seal
+        try:
+            head_prev = s3_client.head_object(Bucket=PROD_BUCKET, Key=s3_key)
+            rolled_back_to_version = head_prev.get("VersionId")
+            prev_obj = s3_client.get_object(Bucket=PROD_BUCKET, Key=s3_key)
+            prev_sha256 = hashlib.sha256(prev_obj["Body"].read()).hexdigest()
+            _write_origin_seal(s3_key, prev_sha256)
+        except ClientError:
+            _write_origin_seal(s3_key, "REVOKED")
+            logger.info(f"[Rollback] No prior clean version existed for {s3_key}; asset removed from Production.")
+    else:
+        # Bucket versioning not active; remove the offending object
+        s3_client.delete_object(Bucket=PROD_BUCKET, Key=s3_key)
+        _write_origin_seal(s3_key, "REVOKED")
+
+    # 4. Emergency CloudFront cache purge
+    invalidation_id = _invalidate_cloudfront_path(s3_key)
+
+    return {
+        "bad_sha256": bad_sha256,
+        "removed_version_id": bad_version_id,
+        "restored_version_id": rolled_back_to_version,
+        "quarantine_path": f"s3://{QUARANTINE_BUCKET}/{quarantine_key}",
+        "invalidation_id": invalidation_id
+    }
 
 
 def _send_sns_alert(subject: str, message: str):
@@ -531,10 +620,237 @@ def _send_sns_alert(subject: str, message: str):
 
 
 # ==============================================================================
-# 7. MAIN AWS LAMBDA HANDLER
+# 7. ORIGIN TAMPER GUARD & CLOSED-LOOP EDGE IMMUNE SYSTEM
+# ==============================================================================
+def handle_origin_tamper_check(bucket: str, s3_key: str) -> dict:
+    """Origin Tamper Guard: Verifies every Production S3 write against Gatekeeper's Seal."""
+    logger.info(f"[TamperGuard] Verifying Production asset seal: s3://{bucket}/{s3_key}")
+    resp = s3_client.get_object(Bucket=bucket, Key=s3_key)
+    actual_bytes = resp["Body"].read()
+    actual_sha256 = hashlib.sha256(actual_bytes).hexdigest()
+
+    # Look up approved seal in DynamoDB
+    approved_sha256 = None
+    try:
+        ioc_table = dynamodb.Table(DYNAMODB_IOC_TABLE)
+        res = ioc_table.get_item(Key={"ioc_type": "SEAL", "ioc_value": s3_key})
+        if "Item" in res:
+            approved_sha256 = res["Item"].get("approved_sha256")
+    except Exception as e:
+        logger.warning(f"[TamperGuard] Seal lookup error: {str(e)}")
+
+    if approved_sha256 and approved_sha256 == actual_sha256:
+        logger.info(f"[TamperGuard] Seal VERIFIED for {s3_key} ({actual_sha256[:12]}...)")
+        return {"file_name": s3_key, "status": "SEAL_VERIFIED", "sha256": actual_sha256}
+
+    # UNAUTHORIZED DIRECT MODIFICATION DETECTED!
+    logger.error(f"[TamperGuard] 🚨 UNAUTHORIZED ORIGIN TAMPERING on {s3_key}! Expected={approved_sha256}, Actual={actual_sha256}")
+    rollback = _rollback_prod_object_version(
+        s3_key=s3_key,
+        quarantine_prefix="tampered",
+        reason="Unauthorized direct write to Production S3 without Gatekeeper Seal"
+    )
+
+    # Record incident in Evidence table
+    try:
+        table = dynamodb.Table(DYNAMODB_EVIDENCE_TABLE)
+        table.put_item(
+            Item={
+                "file_hash": actual_sha256,
+                "timestamp": int(time.time()),
+                "file_name": s3_key.split("/")[-1],
+                "s3_bucket": bucket,
+                "s3_key": s3_key,
+                "risk_score": 100,
+                "status": "TAMPER_ROLLBACK",
+                "findings": [
+                    f"UNAUTHORIZED ORIGIN TAMPERING: Direct write to {PROD_BUCKET} bypassed Gatekeeper Ingest.",
+                    f"Expected Seal: {approved_sha256 or 'NONE'} | Tampered SHA-256: {actual_sha256}",
+                    f"Auto-rolled back S3 Version & purged CloudFront edge cache ({rollback.get('invalidation_id') or 'triggered'})."
+                ]
+            }
+        )
+    except Exception as e:
+        logger.warning(f"[TamperGuard] Evidence log failed: {str(e)}")
+
+    _send_sns_alert(
+        subject=f"[CRITICAL] ORIGIN TAMPERING DETECTED & ROLLED BACK: {s3_key}",
+        message=(
+            f"🚨 UNAUTHORIZED ORIGIN TAMPERING DETECTED 🚨\n\n"
+            f"Someone bypassed the Ingest pipeline and modified Production S3 directly!\n\n"
+            f"Target File: s3://{bucket}/{s3_key}\n"
+            f"Expected Approved SHA-256: {approved_sha256 or 'NO SEAL ON RECORD'}\n"
+            f"Tampered SHA-256: {actual_sha256}\n\n"
+            f"Automated Defense Executed:\n"
+            f" 1. Tampered version quarantined: {rollback['quarantine_path']}\n"
+            f" 2. Production S3 rolled back to version: {rollback['restored_version_id'] or 'Removed (no prior version)'}\n"
+            f" 3. CloudFront Cache Invalidation ID: {rollback['invalidation_id'] or 'N/A'}\n"
+        )
+    )
+
+    return {"file_name": s3_key, "status": "TAMPER_ROLLED_BACK", "details": rollback}
+
+
+def handle_csp_violation_event(event: dict) -> dict:
+    """Closed-Loop Edge Immune System: Handles runtime browser CSP violation reports."""
+    cors_headers = {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Headers": "Content-Type, Accept",
+        "Access-Control-Allow-Methods": "OPTIONS,POST"
+    }
+
+    method = (
+        event.get("requestContext", {}).get("http", {}).get("method")
+        or event.get("httpMethod")
+        or "POST"
+    ).upper()
+    if method == "OPTIONS":
+        return {"statusCode": 200, "headers": cors_headers, "body": json.dumps({"status": "ok"})}
+
+    raw_body = event.get("body", "{}")
+    if isinstance(raw_body, str):
+        try:
+            payload = json.loads(raw_body)
+        except Exception:
+            payload = {}
+    else:
+        payload = raw_body or {}
+
+    report = payload.get("csp-report", payload)
+    source_file = report.get("source-file") or report.get("sourceFile") or ""
+    blocked_uri = report.get("blocked-uri") or report.get("blockedUri") or "unknown"
+    violated_directive = report.get("violated-directive") or report.get("violatedDirective") or "connect-src"
+    document_uri = report.get("document-uri") or report.get("documentUri") or ""
+
+    # Extract S3 key from source-file URL (e.g., https://d123.cloudfront.net/widget.js -> widget.js)
+    parsed = urllib.parse.urlparse(source_file)
+    s3_key = parsed.path.lstrip("/") if parsed.path else source_file.lstrip("/")
+
+    if not s3_key:
+        return {
+            "statusCode": 400,
+            "headers": cors_headers,
+            "body": json.dumps({"error": "Missing source-file in CSP violation report"})
+        }
+
+    logger.error(f"[EdgeImmune] 🚨 Runtime CSP violation by '{s3_key}' -> tried contacting '{blocked_uri}' ({violated_directive})")
+
+    case_id = f"CASE-CSP-{int(time.time())}-{uuid.uuid4().hex[:5].upper()}"
+    filename = s3_key.split("/")[-1]
+    quarantine_key = f"quarantine/{case_id}/{filename}"
+
+    try:
+        rollback = _rollback_prod_object_version(
+            s3_key=s3_key,
+            quarantine_prefix="immune",
+            reason=f"Runtime CSP Violation: {violated_directive} -> {blocked_uri}",
+            quarantine_key_override=quarantine_key
+        )
+        bad_sha256 = rollback["bad_sha256"]
+        findings_list = [
+            f"EDGE IMMUNE SYSTEM TRIGGERED: Runtime browser CSP violation ({violated_directive}).",
+            f"Blocked unauthorized exfiltration target: {blocked_uri} (Page: {document_uri or 'N/A'})",
+            f"Auto-quarantined bad version ({case_id}), restored/removed from Production & purged CloudFront cache."
+        ]
+
+        # Open Quarantine Case in DynamoDB for SOC Analyst visibility
+        try:
+            cases_table = dynamodb.Table(DYNAMODB_CASES_TABLE)
+            cases_table.put_item(
+                Item={
+                    "case_id": case_id,
+                    "created_at": int(time.time()),
+                    "file_hash": bad_sha256,
+                    "file_name": filename,
+                    "original_s3_key": s3_key,
+                    "quarantine_s3_path": rollback["quarantine_path"],
+                    "risk_score": 100,
+                    "severity": "HIGH",
+                    "findings": findings_list,
+                    "status": "PENDING_REVIEW",
+                    "analyst_notes": "Quarantined automatically at runtime by Browser CSP + Edge Immune System."
+                }
+            )
+        except Exception as e:
+            logger.warning(f"[EdgeImmune] Cases table write skipped: {str(e)}")
+
+        # Auto-learn bad hash into Threat Intel IOCs
+        ioc_table = dynamodb.Table(DYNAMODB_IOC_TABLE)
+        ioc_table.put_item(
+            Item={
+                "ioc_type": "SHA256",
+                "ioc_value": bad_sha256,
+                "first_detected": int(time.time()),
+                "file_name": filename,
+                "threat_name": f"Edge Immune System: Runtime Exfiltration ({blocked_uri})",
+                "risk_score": 100
+            }
+        )
+
+        # Log to Evidence table
+        ev_table = dynamodb.Table(DYNAMODB_EVIDENCE_TABLE)
+        ev_table.put_item(
+            Item={
+                "file_hash": bad_sha256,
+                "timestamp": int(time.time()),
+                "file_name": filename,
+                "s3_bucket": PROD_BUCKET,
+                "s3_key": s3_key,
+                "risk_score": 100,
+                "case_id": case_id,
+                "status": "IMMUNE_ROLLBACK",
+                "findings": findings_list
+            }
+        )
+
+        _send_sns_alert(
+            subject=f"[EDGE IMMUNE] Runtime Attack Quarantined: {filename}",
+            message=(
+                f"🛡️ CLOSED-LOOP EDGE IMMUNE SYSTEM ACTIVATED 🛡️\n\n"
+                f"A deployed script triggered a runtime Content-Security-Policy violation in a user's browser!\n\n"
+                f"Case ID: {case_id}\n"
+                f"Offending Script: {s3_key}\n"
+                f"Blocked Destination: {blocked_uri}\n"
+                f"Violated Rule: {violated_directive}\n"
+                f"SHA-256 Blacklisted: {bad_sha256}\n\n"
+                f"Automated Healing Completed:\n"
+                f" 1. Infected version quarantined: {rollback['quarantine_path']}\n"
+                f" 2. Production S3 rolled back to clean version: {rollback['restored_version_id'] or 'Removed from Production'}\n"
+                f" 3. CloudFront Cache Purged: {rollback['invalidation_id'] or 'N/A'}\n"
+                f" 4. Hash added to Gatekeeper-ThreatIntel-IOCs\n"
+            )
+        )
+
+        return {
+            "statusCode": 200,
+            "headers": cors_headers,
+            "body": json.dumps({
+                "status": "IMMUNE_ROLLBACK_COMPLETE",
+                "case_id": case_id,
+                "s3_key": s3_key,
+                "rollback": rollback
+            })
+        }
+
+    except ClientError as e:
+        logger.warning(f"[EdgeImmune] Could not roll back {s3_key}: {str(e)}")
+        return {
+            "statusCode": 200,
+            "headers": cors_headers,
+            "body": json.dumps({"status": "CSP_LOGGED_NO_ACTIVE_PROD_OBJECT", "s3_key": s3_key, "detail": str(e)})
+        }
+
+
+# ==============================================================================
+# 8. MAIN AWS LAMBDA HANDLER
 # ==============================================================================
 def lambda_handler(event, context):
     logger.info(f"Gatekeeper invoked with event: {json.dumps(event)}")
+
+    # Route 1: HTTP Event (Lambda Function URL / API Gateway CSP Violation Report)
+    if "requestContext" in event or "csp-report" in event or "body" in event:
+        return handle_csp_violation_event(event)
+
     if "Records" not in event:
         return {"statusCode": 200, "body": json.dumps({"message": "No records to process"})}
 
@@ -543,15 +859,22 @@ def lambda_handler(event, context):
         if record.get("eventSource") != "aws:s3":
             continue
 
-        ingest_bucket = record["s3"]["bucket"]["name"]
+        source_bucket = record["s3"]["bucket"]["name"]
         raw_key = record["s3"]["object"]["key"]
         s3_key = urllib.parse.unquote_plus(raw_key)
 
-        logger.info(f"--- [Gatekeeper Inspection Start] File: s3://{ingest_bucket}/{s3_key} ---")
+        # Route 2: Origin Tamper Guard (Direct write to Production S3 bucket)
+        if source_bucket == PROD_BUCKET:
+            tamper_res = handle_origin_tamper_check(source_bucket, s3_key)
+            results.append(tamper_res)
+            continue
+
+        # Route 3: Standard 4-Phase Gatekeeper Inspection (Ingest S3 bucket)
+        logger.info(f"--- [Gatekeeper Inspection Start] File: s3://{source_bucket}/{s3_key} ---")
 
         try:
             # 1. Acquisition
-            acq = acquire_file_data(ingest_bucket, s3_key)
+            acq = acquire_file_data(source_bucket, s3_key)
             body_bytes = acq["body_bytes"]
             metadata = acq["metadata"]
             file_hash = metadata["file_hash"]
@@ -568,11 +891,11 @@ def lambda_handler(event, context):
 
             # 5. Routing
             if severity == "LOW":
-                outcome = handle_clean_path(ingest_bucket, s3_key, metadata, risk)
+                outcome = handle_clean_path(source_bucket, s3_key, metadata, risk)
             elif severity == "MEDIUM":
-                outcome = handle_suspicious_path(ingest_bucket, s3_key, metadata, risk)
+                outcome = handle_suspicious_path(source_bucket, s3_key, metadata, risk)
             else:
-                outcome = handle_malicious_path(ingest_bucket, s3_key, metadata, risk)
+                outcome = handle_malicious_path(source_bucket, s3_key, metadata, risk)
 
             summary = {
                 "file_name": s3_key,

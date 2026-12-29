@@ -12,6 +12,8 @@ const STATE = {
     reports: JSON.parse(localStorage.getItem('gk_reports') || '[]'),
     quarantine: JSON.parse(localStorage.getItem('gk_quarantine') || '[]'),
     iocs: JSON.parse(localStorage.getItem('gk_iocs') || '[]'),
+    seals: JSON.parse(localStorage.getItem('gk_seals') || '[]'),
+    immuneEvents: JSON.parse(localStorage.getItem('gk_immune_events') || '[]'),
     aws: JSON.parse(localStorage.getItem('gk_aws_config') || JSON.stringify({
         accessKeyId: '',
         secretAccessKey: '',
@@ -19,7 +21,8 @@ const STATE = {
         ingestBucket: '',
         prodBucket: '',
         quarantineBucket: '',
-        cloudFrontDomain: ''
+        cloudFrontDomain: '',
+        immuneEndpointUrl: ''
     }))
 };
 
@@ -112,6 +115,8 @@ function openAwsSettingsModal() {
     document.getElementById('cfgProdBucket').value = STATE.aws.prodBucket || '';
     document.getElementById('cfgQuarantineBucket').value = STATE.aws.quarantineBucket || '';
     document.getElementById('cfgCloudFrontDomain').value = STATE.aws.cloudFrontDomain || '';
+    const immuneInput = document.getElementById('cfgImmuneEndpointUrl');
+    if (immuneInput) immuneInput.value = STATE.aws.immuneEndpointUrl || '';
     document.getElementById('awsSettingsModal').classList.remove('hidden');
 }
 
@@ -120,6 +125,7 @@ function closeAwsSettingsModal() {
 }
 
 function saveAwsSettings() {
+    const immuneInput = document.getElementById('cfgImmuneEndpointUrl');
     STATE.aws = {
         accessKeyId: document.getElementById('cfgAccessKey').value.trim(),
         secretAccessKey: document.getElementById('cfgSecretKey').value.trim(),
@@ -127,7 +133,8 @@ function saveAwsSettings() {
         ingestBucket: document.getElementById('cfgIngestBucket').value.trim(),
         prodBucket: document.getElementById('cfgProdBucket').value.trim(),
         quarantineBucket: document.getElementById('cfgQuarantineBucket').value.trim(),
-        cloudFrontDomain: document.getElementById('cfgCloudFrontDomain').value.trim()
+        cloudFrontDomain: document.getElementById('cfgCloudFrontDomain').value.trim(),
+        immuneEndpointUrl: immuneInput ? immuneInput.value.trim() : ''
     };
     localStorage.setItem('gk_aws_config', JSON.stringify(STATE.aws));
     initAwsSdk();
@@ -216,16 +223,22 @@ async function dispatchToLiveAwsIngest() {
         // --- STEP 1: UPLOAD TO S3 INGEST BUCKET ---
         setLiveStep(1, 'active', `Uploading ${filename} to s3://${ingestBucket}...`);
 
-        let contentType = "application/octet-stream";
+        let contentType = STATE.selectedMimeType || "application/octet-stream";
         if (filename.endsWith(".html")) contentType = "text/html";
         else if (filename.endsWith(".css")) contentType = "text/css";
         else if (filename.endsWith(".js")) contentType = "application/javascript";
         else if (filename.endsWith(".json")) contentType = "application/json";
+        else if (filename.endsWith(".png")) contentType = "image/png";
+        else if (filename.endsWith(".jpg") || filename.endsWith(".jpeg")) contentType = "image/jpeg";
+        else if (filename.endsWith(".svg")) contentType = "image/svg+xml";
+        else if (filename.endsWith(".webp")) contentType = "image/webp";
+
+        const uploadBody = STATE.selectedFileBytes || content;
 
         await s3.putObject({
             Bucket: ingestBucket,
             Key: filename,
-            Body: content,
+            Body: uploadBody,
             ContentType: contentType
         }).promise();
 
@@ -251,18 +264,21 @@ async function dispatchToLiveAwsIngest() {
 
         // --- STEP 3: POLL DYNAMODB EVIDENCE & FINDINGS ---
         setLiveStep(3, 'active', `Querying Evidence & Threat findings from DynamoDB...`);
-        const sha256 = await computeSha256(content);
+        const sha256 = STATE.selectedFileBytes ? await computeSha256Bytes(STATE.selectedFileBytes) : await computeSha256(content);
 
         let evidenceRecord = null;
         for (let j = 0; j < 8; j++) {
             await new Promise(r => setTimeout(r, 600));
             try {
-                const res = await ddb.get({
+                const res = await ddb.query({
                     TableName: "Gatekeeper-EvidenceMetadata",
-                    Key: { file_hash: sha256 }
+                    KeyConditionExpression: "file_hash = :h",
+                    ExpressionAttributeValues: { ":h": sha256 },
+                    ScanIndexForward: false,
+                    Limit: 1
                 }).promise();
-                if (res.Item) {
-                    evidenceRecord = res.Item;
+                if (res.Items && res.Items.length > 0 && res.Items[0].status !== 'ACQUIRED') {
+                    evidenceRecord = res.Items[0];
                     break;
                 }
             } catch (e) {
@@ -493,12 +509,15 @@ function calculateShannonEntropy(str) {
     return Math.round(entropy * 10000) / 10000;
 }
 
-async function computeSha256(str) {
-    const encoder = new TextEncoder();
-    const data = encoder.encode(str);
-    const hashBuffer = await crypto.subtle.digest('SHA-256', data);
+async function computeSha256Bytes(bytesOrBuffer) {
+    const hashBuffer = await crypto.subtle.digest('SHA-256', bytesOrBuffer);
     const hashArray = Array.from(new Uint8Array(hashBuffer));
     return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function computeSha256(str) {
+    const encoder = new TextEncoder();
+    return computeSha256Bytes(encoder.encode(str));
 }
 
 async function inspectPayload(filename, content) {
@@ -683,48 +702,58 @@ function autoIngestThreatIoc(result) {
 }
 
 // Live DynamoDB Sync Functions
-async function syncEvidenceFromDynamoDB() {
+async function syncEvidenceFromDynamoDB(silent = false) {
     if (!ddb) {
-        alert("Please connect your AWS credentials first.");
-        openAwsSettingsModal();
+        if (!silent) {
+            alert("Please connect your AWS credentials first.");
+            openAwsSettingsModal();
+        }
         return;
     }
     try {
-        const res = await ddb.scan({ TableName: "Gatekeeper-EvidenceMetadata", Limit: 30 }).promise();
+        const res = await ddb.scan({ TableName: "Gatekeeper-EvidenceMetadata", Limit: 50 }).promise();
         if (res.Items && res.Items.length > 0) {
-            STATE.reports = res.Items.map(item => ({
-                filename: item.file_name || item.s3_key || 'unknown',
-                sha256: item.file_hash,
-                md5: item.md5 || 'N/A',
-                riskScore: item.risk_score || 0,
-                severity: item.risk_score >= 70 ? 'HIGH' : (item.risk_score >= 30 ? 'MEDIUM' : 'LOW'),
-                action: item.status || 'PROCESSED',
-                explanation: `Synced from DynamoDB (Status: ${item.status})`,
-                findings: item.findings || [],
-                timestamp: item.timestamp ? new Date(item.timestamp * 1000).toISOString() : new Date().toISOString()
-            }));
+            const sorted = [...res.Items].sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+            STATE.reports = sorted.map(item => {
+                const score = item.risk_score !== undefined ? Number(item.risk_score) : (item.status === 'BLOCKED_MALICIOUS' ? 95 : (item.status === 'QUARANTINED_SUSPICIOUS' ? 50 : 0));
+                return {
+                    filename: item.file_name || item.s3_key || 'unknown',
+                    sha256: item.file_hash,
+                    md5: item.md5 || 'N/A',
+                    entropy: item.entropy || 'N/A',
+                    riskScore: score,
+                    severity: score >= 70 ? 'HIGH' : (score >= 30 ? 'MEDIUM' : 'LOW'),
+                    action: item.status || 'PROCESSED',
+                    explanation: `Synced from DynamoDB (Status: ${item.status || 'RECORDED'})`,
+                    findings: item.findings || [],
+                    timestamp: item.timestamp ? new Date(item.timestamp * 1000).toISOString() : new Date().toISOString()
+                };
+            });
             localStorage.setItem('gk_reports', JSON.stringify(STATE.reports));
             renderAuditLog();
             updateBadges();
-            alert(`✅ Synchronized ${res.Items.length} evidence records directly from DynamoDB!`);
-        } else {
+            if (!silent) alert(`✅ Synchronized ${res.Items.length} evidence records directly from DynamoDB!`);
+        } else if (!silent) {
             alert("DynamoDB Evidence table is currently empty.");
         }
     } catch (e) {
-        alert(`Failed to sync from DynamoDB: ${e.message}`);
+        if (!silent) alert(`Failed to sync from DynamoDB: ${e.message}`);
     }
 }
 
-async function syncQuarantineFromDynamoDB() {
+async function syncQuarantineFromDynamoDB(silent = false) {
     if (!ddb) {
-        alert("Please connect your AWS credentials first.");
-        openAwsSettingsModal();
+        if (!silent) {
+            alert("Please connect your AWS credentials first.");
+            openAwsSettingsModal();
+        }
         return;
     }
     try {
         const res = await ddb.scan({ TableName: "Gatekeeper-QuarantineCases" }).promise();
-        if (res.Items && res.Items.length > 0) {
-            STATE.quarantine = res.Items.map(i => ({
+        if (res.Items) {
+            const sorted = [...res.Items].sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
+            STATE.quarantine = sorted.map(i => ({
                 caseId: i.case_id,
                 filename: i.file_name,
                 sha256: i.file_hash,
@@ -736,25 +765,26 @@ async function syncQuarantineFromDynamoDB() {
             localStorage.setItem('gk_quarantine', JSON.stringify(STATE.quarantine));
             renderQuarantineList();
             updateBadges();
-            alert(`✅ Synchronized ${res.Items.length} quarantine cases directly from DynamoDB!`);
-        } else {
-            alert("No quarantine cases found in DynamoDB.");
+            if (!silent) alert(`✅ Synchronized ${res.Items.length} quarantine cases directly from DynamoDB!`);
         }
     } catch (e) {
-        alert(`Failed to sync from DynamoDB: ${e.message}`);
+        if (!silent) alert(`Failed to sync from DynamoDB: ${e.message}`);
     }
 }
 
-async function syncIocsFromDynamoDB() {
+async function syncIocsFromDynamoDB(silent = false) {
     if (!ddb) {
-        alert("Please connect your AWS credentials first.");
-        openAwsSettingsModal();
+        if (!silent) {
+            alert("Please connect your AWS credentials first.");
+            openAwsSettingsModal();
+        }
         return;
     }
     try {
         const res = await ddb.scan({ TableName: "Gatekeeper-ThreatIntel-IOCs" }).promise();
-        if (res.Items && res.Items.length > 0) {
-            STATE.iocs = res.Items.map(i => ({
+        if (res.Items) {
+            const threatOnly = res.Items.filter(i => i.ioc_type !== 'SEAL');
+            STATE.iocs = threatOnly.map(i => ({
                 type: i.ioc_type || 'SHA256',
                 value: i.ioc_value,
                 family: i.threat_name || 'Known Threat Indicator',
@@ -764,10 +794,10 @@ async function syncIocsFromDynamoDB() {
             localStorage.setItem('gk_iocs', JSON.stringify(STATE.iocs));
             renderThreatIntel();
             updateBadges();
-            alert(`✅ Synchronized ${res.Items.length} threat indicators directly from DynamoDB!`);
+            if (!silent) alert(`✅ Synchronized ${threatOnly.length} threat indicators directly from DynamoDB!`);
         }
     } catch (e) {
-        alert(`Failed to sync Threat Intel from DynamoDB: ${e.message}`);
+        if (!silent) alert(`Failed to sync Threat Intel from DynamoDB: ${e.message}`);
     }
 }
 
@@ -982,12 +1012,239 @@ function switchTab(tabId) {
     if (tabId === 'reports') renderAuditLog();
     if (tabId === 'quarantine') renderQuarantineList();
     if (tabId === 'threatIntel') renderThreatIntel();
+    if (tabId === 'immune') {
+        renderOriginSeals();
+        renderImmuneEvents();
+    }
+}
+
+let autoSyncTimer = null;
+function toggleAutoSync() {
+    const btn = document.getElementById('autoSyncBtn');
+    const dot = document.getElementById('autoSyncDot');
+    const label = document.getElementById('autoSyncLabel');
+
+    if (autoSyncTimer) {
+        clearInterval(autoSyncTimer);
+        autoSyncTimer = null;
+        if (dot) dot.className = 'h-1.5 w-1.5 rounded-full bg-slate-500';
+        if (label) label.innerText = 'Auto-Sync: OFF';
+        if (btn) btn.classList.remove('border-emerald-500/50');
+    } else {
+        if (!ddb) {
+            alert("Please connect your AWS credentials in 'AWS Connect' first.");
+            openAwsSettingsModal();
+            return;
+        }
+        if (dot) dot.className = 'h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse';
+        if (label) label.innerText = 'Auto-Sync: ON (5s)';
+        if (btn) btn.classList.add('border-emerald-500/50');
+        runFullDynamoSync(true);
+        autoSyncTimer = setInterval(() => runFullDynamoSync(true), 5000);
+    }
+}
+
+async function runFullDynamoSync(silent = false) {
+    if (!ddb) return;
+    await syncEvidenceFromDynamoDB(silent);
+    await syncQuarantineFromDynamoDB(silent);
+    await syncIocsFromDynamoDB(silent);
+    await syncImmuneAndSealsFromDynamoDB(silent);
 }
 
 function updateBadges() {
     document.getElementById('reportCountBadge').innerText = STATE.reports.length;
     document.getElementById('quarantineCountBadge').innerText = STATE.quarantine.filter(q => q.status === 'PENDING_REVIEW').length;
     document.getElementById('iocCountBadge').innerText = STATE.iocs.length;
+    const immuneBadge = document.getElementById('immuneCountBadge');
+    if (immuneBadge) immuneBadge.innerText = STATE.immuneEvents.length;
+}
+
+// ==============================================================================
+// 8B. EDGE IMMUNE SYSTEM & ORIGIN TAMPER GUARD
+// ==============================================================================
+async function syncImmuneAndSealsFromDynamoDB(silent = false) {
+    if (!ddb) {
+        if (!silent) {
+            alert("Please connect your AWS credentials first.");
+            openAwsSettingsModal();
+        }
+        return;
+    }
+
+    try {
+        // 1. Fetch Approved Origin Seals from ThreatIntel-IOCs (ioc_type == 'SEAL')
+        const iocRes = await ddb.scan({ TableName: "Gatekeeper-ThreatIntel-IOCs" }).promise();
+        const items = iocRes.Items || [];
+        STATE.seals = items
+            .filter(i => i.ioc_type === 'SEAL')
+            .map(i => ({
+                key: i.ioc_value,
+                approvedSha256: i.approved_sha256,
+                approvedAt: i.approved_at ? new Date(i.approved_at * 1000).toLocaleString() : 'N/A',
+                status: 'SEALED'
+            }));
+        localStorage.setItem('gk_seals', JSON.stringify(STATE.seals));
+
+        // 2. Fetch TAMPER_ROLLBACK and IMMUNE_ROLLBACK events from EvidenceMetadata
+        const evRes = await ddb.scan({ TableName: "Gatekeeper-EvidenceMetadata", Limit: 50 }).promise();
+        const evItems = evRes.Items || [];
+        STATE.immuneEvents = evItems
+            .filter(i => i.status === 'TAMPER_ROLLBACK' || i.status === 'IMMUNE_ROLLBACK')
+            .map(i => ({
+                timestamp: i.timestamp ? new Date(i.timestamp * 1000).toLocaleString() : new Date().toLocaleString(),
+                asset: i.s3_key || i.file_name || 'unknown',
+                type: i.status,
+                details: (i.findings || []).join(' | ')
+            }));
+        localStorage.setItem('gk_immune_events', JSON.stringify(STATE.immuneEvents));
+
+        renderOriginSeals();
+        renderImmuneEvents();
+        updateBadges();
+        if (!silent) alert(`✅ Synced ${STATE.seals.length} Origin Seals and ${STATE.immuneEvents.length} Rollback/Immune events!`);
+    } catch (e) {
+        if (!silent) alert(`Failed to sync from DynamoDB: ${e.message}`);
+    }
+}
+
+async function verifyProductionSealsLive() {
+    if (!s3 || !STATE.aws.prodBucket) {
+        alert("Please configure AWS credentials and Production Bucket name in AWS Connect.");
+        openAwsSettingsModal();
+        return;
+    }
+
+    const tbody = document.getElementById('originSealsTableBody');
+    tbody.innerHTML = `<tr><td colspan="3" class="p-6 text-center text-cyan-400"><i class="fa-solid fa-spinner fa-spin mr-2"></i>Verifying live Production S3 hashes against DynamoDB Seals...</td></tr>`;
+
+    try {
+        const listRes = await s3.listObjectsV2({ Bucket: STATE.aws.prodBucket }).promise();
+        const objects = listRes.Contents || [];
+        const verifiedRows = [];
+
+        for (const obj of objects) {
+            const getRes = await s3.getObject({ Bucket: STATE.aws.prodBucket, Key: obj.Key }).promise();
+            const textBody = new TextDecoder().decode(getRes.Body);
+            const actualSha = await computeSha256(textBody);
+            const seal = STATE.seals.find(s => s.key === obj.Key);
+            const isMatch = seal && seal.approvedSha256 === actualSha;
+
+            verifiedRows.push({
+                key: obj.Key,
+                approvedSha256: seal ? seal.approvedSha256 : actualSha,
+                status: isMatch ? 'VERIFIED' : (seal ? 'TAMPER_MISMATCH' : 'UNSEALED')
+            });
+        }
+
+        STATE.seals = verifiedRows;
+        localStorage.setItem('gk_seals', JSON.stringify(STATE.seals));
+        renderOriginSeals();
+    } catch (e) {
+        alert(`Error verifying Production S3 seals: ${e.message}`);
+        renderOriginSeals();
+    }
+}
+
+function renderOriginSeals() {
+    const tbody = document.getElementById('originSealsTableBody');
+    if (!tbody) return;
+    tbody.innerHTML = '';
+
+    if (STATE.seals.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="3" class="p-6 text-center text-slate-500">No Production Seals recorded yet. Promote a clean file or click "Sync Seals & Rollbacks".</td></tr>`;
+        return;
+    }
+
+    STATE.seals.forEach(s => {
+        let badge = `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">SEAL VERIFIED</span>`;
+        if (s.status === 'TAMPER_MISMATCH') {
+            badge = `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/20 text-rose-400 border border-rose-500/40">TAMPER DETECTED</span>`;
+        } else if (s.status === 'UNSEALED') {
+            badge = `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/15 text-amber-400 border border-amber-500/30">UNSEALED</span>`;
+        }
+
+        tbody.innerHTML += `
+            <tr class="hover:bg-slate-800/40">
+                <td class="p-2.5 font-bold text-white">${s.key}</td>
+                <td class="p-2.5 text-cyan-400 truncate max-w-[180px]">${s.approvedSha256}</td>
+                <td class="p-2.5 text-right">${badge}</td>
+            </tr>
+        `;
+    });
+}
+
+function renderImmuneEvents() {
+    const tbody = document.getElementById('immuneEventsTableBody');
+    if (!tbody) return;
+    tbody.innerHTML = '';
+
+    if (STATE.immuneEvents.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="4" class="p-8 text-center text-slate-500">No runtime immune or tamper rollback events recorded yet.</td></tr>`;
+        return;
+    }
+
+    STATE.immuneEvents.forEach(ev => {
+        const isTamper = ev.type === 'TAMPER_ROLLBACK';
+        const badge = isTamper
+            ? `<span class="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/20 text-rose-300 border border-rose-500/40">ORIGIN TAMPER ROLLBACK</span>`
+            : `<span class="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-purple-500/20 text-purple-300 border border-purple-500/40">EDGE IMMUNE ROLLBACK</span>`;
+
+        tbody.innerHTML += `
+            <tr class="hover:bg-slate-800/40">
+                <td class="p-4 text-slate-400">${ev.timestamp}</td>
+                <td class="p-4 font-bold text-white">${ev.asset}</td>
+                <td class="p-4">${badge}</td>
+                <td class="p-4 text-slate-300">${ev.details}</td>
+            </tr>
+        `;
+    });
+}
+
+async function dispatchCspViolationTest() {
+    const sourceFile = document.getElementById('immuneSourceFile').value.trim();
+    const blockedUri = document.getElementById('immuneBlockedUri').value.trim();
+    const resultBox = document.getElementById('immuneActionResult');
+
+    if (!sourceFile || !blockedUri) {
+        alert("Please provide both an offending script path and a blocked URI.");
+        return;
+    }
+
+    const cspPayload = {
+        "csp-report": {
+            "document-uri": STATE.aws.cloudFrontDomain ? `https://${STATE.aws.cloudFrontDomain}/index.html` : "https://cdn.example.com/index.html",
+            "violated-directive": "connect-src",
+            "blocked-uri": blockedUri,
+            "source-file": STATE.aws.cloudFrontDomain ? `https://${STATE.aws.cloudFrontDomain}/${sourceFile.replace(/^\//, '')}` : `https://cdn.example.com/${sourceFile.replace(/^\//, '')}`
+        }
+    };
+
+    resultBox.classList.remove('hidden');
+
+    if (STATE.aws.immuneEndpointUrl) {
+        resultBox.innerHTML = `<div class="text-cyan-400"><i class="fa-solid fa-spinner fa-spin mr-2"></i>Sending live W3C CSP violation report to Immune Lambda...</div>`;
+        try {
+            const resp = await fetch(STATE.aws.immuneEndpointUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(cspPayload)
+            });
+            const data = await resp.json();
+            resultBox.innerHTML = `
+                <div class="text-emerald-400 font-bold">✅ Immune Lambda Executed Live Rollback!</div>
+                <div class="text-slate-300">Response: ${JSON.stringify(data)}</div>
+            `;
+            await syncImmuneAndSealsFromDynamoDB();
+        } catch (e) {
+            resultBox.innerHTML = `<div class="text-rose-400">❌ Failed to reach Immune Endpoint: ${e.message}</div>`;
+        }
+    } else {
+        resultBox.innerHTML = `
+            <div class="text-amber-300 font-bold">ℹ️ Immune Endpoint URL not configured in AWS Connect.</div>
+            <div class="text-slate-300">Enable a <strong>Lambda Function URL</strong> on your <code>cdn-security-gatekeeper</code> Lambda, paste it in <strong>AWS Connect</strong>, and this button will trigger a live S3 Version Rollback + CloudFront Cache Purge!</div>
+        `;
+    }
 }
 
 // ==============================================================================
@@ -1095,6 +1352,8 @@ function exportAuditLogJson() {
 // 10. FILE DROPZONE & EDITOR CONTROLLER
 // ==============================================================================
 function clearEditor() {
+    STATE.selectedFileBytes = null;
+    STATE.selectedMimeType = null;
     document.getElementById('payloadEditor').value = '';
     document.getElementById('previewFilename').innerText = 'No file selected';
     document.getElementById('previewByteSize').innerText = '0 bytes';
@@ -1134,22 +1393,32 @@ fileInput.addEventListener('change', (e) => {
 });
 
 function handleFileUpload(file) {
-    const reader = new FileReader();
-    reader.onload = function(e) {
+    STATE.selectedMimeType = file.type || 'application/octet-stream';
+    const bufReader = new FileReader();
+    bufReader.onload = function(ev) {
+        STATE.selectedFileBytes = new Uint8Array(ev.target.result);
+    };
+    bufReader.readAsArrayBuffer(file);
+
+    const textReader = new FileReader();
+    textReader.onload = function(e) {
         const content = e.target.result;
         document.getElementById('selectedFileName').innerText = file.name;
         document.getElementById('previewFilename').innerText = file.name;
         document.getElementById('selectedFileSize').innerText = `${file.size} bytes`;
         document.getElementById('previewByteSize').innerText = `${file.size} bytes`;
-        document.getElementById('payloadEditor').value = content;
+        document.getElementById('payloadEditor').value = file.type.startsWith('image/') && !file.name.endsWith('.svg')
+            ? `[Binary Image Asset: ${file.name} (${file.size} bytes, ${file.type})]\nRaw binary bytes preserved for S3 Ingest upload & magic-byte inspection.`
+            : content;
         document.getElementById('fileSelectedBar').classList.remove('hidden');
         document.getElementById('scanVerdictCard').classList.add('hidden');
         document.getElementById('liveTrackerContainer').classList.add('hidden');
     };
-    reader.readAsText(file);
+    textReader.readAsText(file);
 }
 
 document.getElementById('payloadEditor').addEventListener('input', (e) => {
+    STATE.selectedFileBytes = null;
     const len = e.target.value.length;
     document.getElementById('previewByteSize').innerText = `${len} bytes`;
 });

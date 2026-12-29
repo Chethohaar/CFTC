@@ -144,7 +144,7 @@ html.light #dropZone:hover {
     border-color: #0284c7 !important;
 }
 
-html.light .divide-slate-800\/60 > * {
+html.light .divide-slate-800\/60>* {
     border-color: #e2e8f0 !important;
 }
 
@@ -153,9 +153,60 @@ html.light thead.bg-slate-950\/80 {
     color: #475569 !important;
 }
 
-html.light #reportModal > div,
-html.light #addIocModal > div {
+html.light #reportModal>div,
+html.light #addIocModal>div,
+html.light #awsSettingsModal>div,
+html.light #corsGuideModal>div {
     background-color: #ffffff !important;
     border-color: #e2e8f0 !important;
 }
 
+/* ========================================================================== */
+/* LIVE ATTACK ARENA STYLES                                                   */
+/* ========================================================================== */
+.arena-scenario-card {
+    transition: transform 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.arena-scenario-card:hover {
+    transform: translateY(-2px);
+}
+
+.arena-scenario-card.selected {
+    border-color: #f43f5e !important;
+    box-shadow: 0 0 0 1px rgba(244, 63, 94, 0.45), 0 10px 25px -5px rgba(244, 63, 94, 0.18);
+}
+
+@keyframes scanBeam {
+    0% {
+        transform: translateY(-100%);
+        opacity: 0.2;
+    }
+
+    50% {
+        opacity: 0.9;
+    }
+
+    100% {
+        transform: translateY(220%);
+        opacity: 0.2;
+    }
+}
+
+.scan-beam {
+    animation: scanBeam 1.2s ease-in-out infinite;
+}
+
+/* Keep hacker terminal authentically dark even in light mode for contrast */
+.attacker-terminal {
+    background-color: #0b1120 !important;
+    color: #e2e8f0 !important;
+}
+
+html.light .attacker-terminal .text-slate-300 {
+    color: #cbd5e1 !important;
+}
+
+html.light .attacker-terminal .text-slate-400 {
+    color: #94a3b8 !important;
+}
